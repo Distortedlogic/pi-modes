@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import extension, { loadConfiguredModes, modeSuffix } from "../src/index.ts";
+import extension, { loadConfiguredModes } from "../src/index.ts";
 
 async function writeModes(path: string, modes: Record<string, unknown>): Promise<void> {
 	await writeFile(path, JSON.stringify({ "pi-modes": modes, "other-extension": { enabled: true } }));
@@ -85,13 +85,14 @@ test("replaces modes and cleans up runtime UI state", async (t) => {
 	extension(api);
 
 	let editorText = "draft";
+	let projectTrusted = true;
 	let widget: string[] | undefined;
 	type TerminalInputHandler = (data: string) => { consume?: boolean; data?: string } | undefined;
 	let terminalInputHandler: TerminalInputHandler | undefined;
 	const context = {
 		cwd: project,
 		mode: "tui",
-		isProjectTrusted: () => true,
+		isProjectTrusted: () => projectTrusted,
 		ui: {
 			getEditorText: () => editorText,
 			setEditorText: (text: string) => {
@@ -112,14 +113,14 @@ test("replaces modes and cleans up runtime UI state", async (t) => {
 
 	await handlers.get("session_start")?.({ reason: "startup" }, context);
 	setMode?.({ name: "test-review" });
-	assert.equal(editorText, `draft${modeSuffix("Review changes")}`);
+	assert.equal(editorText, "draft --- Review changes");
 	assert.deepEqual(widget, ["test-review"]);
 
 	assert.deepEqual(terminalInputHandler?.("\x1b[Z"), { consume: true });
-	assert.equal(editorText, `draft${modeSuffix("Plan changes")}`);
+	assert.equal(editorText, "draft --- Plan changes");
 	assert.deepEqual(handlers.get("input")?.({ text: "question", images: [] }, context), {
 		action: "transform",
-		text: `question${modeSuffix("Plan changes")}`,
+		text: "question --- Plan changes",
 		images: [],
 	});
 
@@ -127,7 +128,13 @@ test("replaces modes and cleans up runtime UI state", async (t) => {
 	await handlers.get("session_start")?.({ reason: "reload" }, context);
 	editorText = "draft";
 	setMode?.({ name: "test-reload" });
-	assert.equal(editorText, `draft${modeSuffix("Reloaded mode")}`);
+	assert.equal(editorText, "draft --- Reloaded mode");
+
+	projectTrusted = false;
+	await handlers.get("session_start")?.({ reason: "reload" }, context);
+	editorText = "untrusted draft";
+	setMode?.({ name: "test-reload" });
+	assert.equal(editorText, "untrusted draft");
 
 	await handlers.get("session_shutdown")?.({ reason: "quit" }, context);
 	assert.equal(widget, undefined);
