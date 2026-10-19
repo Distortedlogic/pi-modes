@@ -1,0 +1,1 @@
+stop giving me low effort responses. u have all the context needed n it should be clear what i am asking for such that if u put in the effort that u will generate a good response. --- no tool calls, just answer.

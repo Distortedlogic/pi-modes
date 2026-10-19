@@ -6,66 +6,73 @@ import test from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import extension, { loadConfiguredModes } from "../src/index.ts";
 
-async function writeModes(path: string, modes: Record<string, unknown>): Promise<void> {
-	await writeFile(path, JSON.stringify({ "pi-modes": modes, "other-extension": { enabled: true } }));
+async function writeModesDir(directory: string, modes: Record<string, string>): Promise<void> {
+	await mkdir(directory, { recursive: true });
+	for (const [name, body] of Object.entries(modes)) {
+		await writeFile(join(directory, `${name}.md`), body);
+	}
 }
 
-test("validates every mode source with the strict schema", async (t) => {
-	const directory = await mkdtemp(join(tmpdir(), "pi-modes-schema-"));
-	t.after(() => rm(directory, { recursive: true, force: true }));
-	const validPath = join(directory, "valid.yml");
-	const invalidPath = join(directory, "invalid.yml");
-	await Promise.all([writeModes(validPath, { review: "valid" }), writeModes(invalidPath, { review: 42 })]);
-
-	assert.deepEqual(Object.fromEntries(await loadConfiguredModes([validPath])), { review: "valid" });
-	await assert.rejects(loadConfiguredModes([validPath, invalidPath]), /Invalid configuration.*pi-modes/);
+test("falls back to exec when no directories are given", async () => {
+	assert.deepEqual(Object.fromEntries(await loadConfiguredModes([])), { exec: "" });
 });
 
-test("applies source precedence over an ordered list of AGENTS.yml files", async (t) => {
-	const directory = await mkdtemp(join(tmpdir(), "pi-modes-sources-"));
+test("falls back to exec when the given directory has no .md files", async (t) => {
+	const directory = await mkdtemp(join(tmpdir(), "pi-modes-empty-"));
 	t.after(() => rm(directory, { recursive: true, force: true }));
-	const packageRoot = join(directory, "owned");
-	const userPackage = join(directory, "user-package");
-	const projectPackage = join(directory, "project-package");
-	const projectRoot = join(directory, "project");
-	await Promise.all(
-		[packageRoot, userPackage, projectPackage, projectRoot].map((path) => mkdir(path, { recursive: true })),
-	);
-	await Promise.all([
-		writeModes(join(packageRoot, "AGENTS.yml"), { review: "owned", "owned-only": "owned" }),
-		writeModes(join(userPackage, "AGENTS.yml"), { review: "user", "user-only": "user" }),
-		writeModes(join(projectPackage, "AGENTS.yml"), {
-			review: "project package",
-			"package-only": "project package",
-		}),
-		writeModes(join(projectRoot, "AGENTS.yml"), { review: "project root", "root-only": "project root" }),
-	]);
+	await writeFile(join(directory, "notes.txt"), "ignored");
+	assert.deepEqual(Object.fromEntries(await loadConfiguredModes([directory])), { exec: "" });
+});
 
-	const sourcePaths = [packageRoot, userPackage, projectPackage, projectRoot].map((path) => join(path, "AGENTS.yml"));
-	assert.deepEqual(Object.fromEntries(await loadConfiguredModes(sourcePaths)), {
-		review: "project root",
-		"owned-only": "owned",
-		"user-only": "user",
-		"package-only": "project package",
-		"root-only": "project root",
+test("reads .md files, trims the body, and uses the filename as the mode name", async (t) => {
+	const directory = await mkdtemp(join(tmpdir(), "pi-modes-read-"));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	await writeModesDir(directory, { review: "Review changes\n", plan: "  Plan changes  " });
+	assert.deepEqual(Object.fromEntries(await loadConfiguredModes([directory])), {
+		review: "Review changes",
+		plan: "Plan changes",
 	});
 });
 
+test("later directories override earlier directories", async (t) => {
+	const root = await mkdtemp(join(tmpdir(), "pi-modes-override-"));
+	t.after(() => rm(root, { recursive: true, force: true }));
+	const a = join(root, "a");
+	const b = join(root, "b");
+	await writeModesDir(a, { shared: "A", "only-a": "A-only" });
+	await writeModesDir(b, { shared: "B", "only-b": "B-only" });
+	assert.deepEqual(Object.fromEntries(await loadConfiguredModes([a, b])), {
+		shared: "B",
+		"only-a": "A-only",
+		"only-b": "B-only",
+	});
+});
+
+test("ignores non-.md entries and subdirectories", async (t) => {
+	const directory = await mkdtemp(join(tmpdir(), "pi-modes-filter-"));
+	t.after(() => rm(directory, { recursive: true, force: true }));
+	await mkdir(join(directory, "sub"), { recursive: true });
+	await writeFile(join(directory, "notes.txt"), "ignored");
+	await writeFile(join(directory, "mode.md"), "included");
+	assert.deepEqual(Object.fromEntries(await loadConfiguredModes([directory])), { mode: "included" });
+});
+
 test("replaces modes and cleans up runtime UI state", async (t) => {
-	const directory = await mkdtemp(join(tmpdir(), "pi-modes-runtime-"));
-	const agentDirectory = join(directory, "agent");
-	const project = join(directory, "project");
+	const root = await mkdtemp(join(tmpdir(), "pi-modes-runtime-"));
+	const agentDirectory = join(root, "agent");
+	const project = join(root, "project");
+	const projectModes = join(project, ".modes");
 	await Promise.all([mkdir(agentDirectory), mkdir(project)]);
-	await writeModes(join(project, "AGENTS.yml"), {
-		"test-review": "Review changes",
+	await writeModesDir(projectModes, {
 		"test-plan": "Plan changes",
+		"test-review": "Review changes",
 	});
 	const previousAgentDirectory = process.env.PI_CODING_AGENT_DIR;
 	process.env.PI_CODING_AGENT_DIR = agentDirectory;
 	t.after(async () => {
 		if (previousAgentDirectory === undefined) delete process.env.PI_CODING_AGENT_DIR;
 		else process.env.PI_CODING_AGENT_DIR = previousAgentDirectory;
-		await rm(directory, { recursive: true, force: true });
+		await rm(root, { recursive: true, force: true });
 	});
 
 	type Handler = (event: unknown, ctx: ExtensionContext) => unknown;
@@ -112,19 +119,21 @@ test("replaces modes and cleans up runtime UI state", async (t) => {
 	} as unknown as ExtensionContext;
 
 	await handlers.get("session_start")?.({ reason: "startup" }, context);
-	setMode?.({ name: "test-review" });
-	assert.equal(editorText, "draft --- Review changes");
-	assert.deepEqual(widget, ["test-review"]);
-
-	assert.deepEqual(terminalInputHandler?.("\x1b[Z"), { consume: true });
+	setMode?.({ name: "test-plan" });
 	assert.equal(editorText, "draft --- Plan changes");
+	assert.deepEqual(widget, ["test-plan"]);
+
+	// Alphabetical order: test-plan is before test-review, so shift+tab goes to test-review.
+	assert.deepEqual(terminalInputHandler?.("\x1b[Z"), { consume: true });
+	assert.equal(editorText, "draft --- Review changes");
 	assert.deepEqual(handlers.get("input")?.({ text: "question", images: [] }, context), {
 		action: "transform",
-		text: "question --- Plan changes",
+		text: "question --- Review changes",
 		images: [],
 	});
 
-	await writeModes(join(project, "AGENTS.yml"), { "test-reload": "Reloaded mode" });
+	await rm(projectModes, { recursive: true, force: true });
+	await writeModesDir(projectModes, { "test-reload": "Reloaded mode" });
 	await handlers.get("session_start")?.({ reason: "reload" }, context);
 	editorText = "draft";
 	setMode?.({ name: "test-reload" });

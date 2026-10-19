@@ -1,11 +1,10 @@
+import { readdir, readFile } from "node:fs/promises";
+import { basename, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, isKeyRepeat, matchesKey } from "@earendil-works/pi-tui";
-import { discoverAgentsSources, loadAgentsSection } from "pi-agents-yaml";
-import { configurationSchema } from "../agents.ts";
 
 const PACKAGE_ROOT = fileURLToPath(new URL("..", import.meta.url));
-const OWNED_SECTION_PATH = "pi-modes";
 const SEPARATOR = " --- ";
 const WIDGET_KEY = "pi-modes";
 
@@ -24,13 +23,21 @@ export function transformModeInput(text: string, modeText: string): string {
 	return !suffix || text.endsWith(suffix) ? text : `${text}${suffix}`;
 }
 
-export async function loadConfiguredModes(paths: readonly string[]): Promise<[string, string][]> {
-	const configured = new Map<string, string>();
-	for (const path of paths) {
-		const section = await loadAgentsSection(path, OWNED_SECTION_PATH, configurationSchema);
-		if (!section) continue;
-		for (const [name, text] of Object.entries(section.value)) configured.set(name, text);
+async function readModesDirectory(directory: string, modes: Map<string, string>): Promise<void> {
+	const entries = await readdir(directory, { withFileTypes: true }).catch(() => null);
+	if (entries === null) return;
+	const files = entries
+		.filter((entry) => entry.isFile() && entry.name.endsWith(".md"))
+		.sort((a, b) => a.name.localeCompare(b.name));
+	for (const file of files) {
+		const body = (await readFile(resolve(directory, file.name), "utf8")).trim();
+		modes.set(basename(file.name, ".md"), body);
 	}
+}
+
+export async function loadConfiguredModes(directories: readonly string[]): Promise<[string, string][]> {
+	const configured = new Map<string, string>();
+	for (const directory of directories) await readModesDirectory(directory, configured);
 	return configured.size > 0 ? [...configured] : [["exec", ""]];
 }
 
@@ -71,16 +78,13 @@ export default function (pi: ExtensionAPI) {
 		removeTerminalInputListener?.();
 		removeTerminalInputListener = undefined;
 
-		const sources = discoverAgentsSources({
-			cwd: ctx.cwd,
-			projectTrusted: ctx.isProjectTrusted(),
-			packageRoot: PACKAGE_ROOT,
-			agentDirectory: getAgentDir(),
-		});
-		modes = await loadConfiguredModes(
-			sources.filter((source) => source.hasAgentsFile).map((source) => source.sourcePath),
+		const directories = [resolve(PACKAGE_ROOT, "modes"), resolve(getAgentDir(), "modes")];
+		if (ctx.isProjectTrusted()) directories.push(resolve(ctx.cwd, ".modes"));
+		modes = await loadConfiguredModes(directories);
+		modeIndex = Math.max(
+			0,
+			modes.findIndex(([, text]) => text === ""),
 		);
-		modeIndex = 0;
 		showMode(ctx);
 
 		if (ctx.mode !== "tui") return;
